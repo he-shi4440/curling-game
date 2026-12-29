@@ -1,0 +1,1 @@
+{"description":"Curling Clash — a tiny original curling game for the desktop browser. Zero dependencies, works offline.","engines":{"node":">=22.18"},"license":"MIT","name":"curling-clash","private":true,"scripts":{"build":"node build.mjs","start":"node build.mjs && python3 -m http.server 8000"},"version":"1.0.0"}

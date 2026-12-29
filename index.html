@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Curling Clash — a tiny curling game</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+    background: linear-gradient(160deg, #0b1e3a 0%, #12325e 55%, #1b4a7a 100%);
+    color: #eaf4ff; min-height: 100vh;
+    display: flex; flex-direction: column; align-items: center;
+    padding: 18px 12px 28px;
+  }
+  h1 { font-size: 30px; letter-spacing: 1px; text-shadow: 0 2px 10px rgba(0,0,0,.45); }
+  h1 .ice { color: #8fd8ff; }
+  .sub { opacity: .85; margin: 4px 0 14px; font-size: 14px; }
+  #hud {
+    display: flex; gap: 10px; flex-wrap: wrap; justify-content: center;
+    margin-bottom: 12px; font-size: 15px;
+  }
+  .card {
+    background: rgba(255,255,255,.10); border: 1px solid rgba(255,255,255,.25);
+    border-radius: 12px; padding: 8px 16px; min-width: 128px; text-align: center;
+    backdrop-filter: blur(4px);
+  }
+  .card b { font-size: 22px; display: block; }
+  .card .who { font-size: 12px; text-transform: uppercase; letter-spacing: 1px; opacity: .85; }
+  .dot { display: inline-block; width: 11px; height: 11px; border-radius: 50%;
+         vertical-align: -1px; margin-right: 5px; border: 2px solid rgba(255,255,255,.8); }
+  .red { background: #e23b3b; } .yel { background: #f5c518; }
+  #wrap { position: relative; }
+  canvas {
+    display: block; border-radius: 16px;
+    box-shadow: 0 18px 50px rgba(0,0,0,.5), inset 0 0 0 2px rgba(255,255,255,.35);
+    max-width: 96vw; height: auto; touch-action: none; cursor: crosshair;
+  }
+  #msg {
+    margin-top: 12px; font-size: 17px; font-weight: 600; min-height: 24px; text-align: center;
+  }
+  #powerbar {
+    width: min(560px, 92vw); height: 16px; margin-top: 8px;
+    background: rgba(255,255,255,.15); border: 1px solid rgba(255,255,255,.35);
+    border-radius: 9px; overflow: hidden;
+  }
+  #powerfill {
+    height: 100%; width: 0%;
+    background: linear-gradient(90deg, #57d977, #f5c518 60%, #e23b3b);
+    transition: none;
+  }
+  .row { display: flex; gap: 10px; margin-top: 14px; flex-wrap: wrap; justify-content: center; }
+  button {
+    font: inherit; font-weight: 600; cursor: pointer;
+    background: #8fd8ff; color: #0b1e3a; border: none;
+    padding: 10px 20px; border-radius: 999px;
+    box-shadow: 0 4px 14px rgba(0,0,0,.35);
+  }
+  button:hover { background: #b5e6ff; }
+  button.ghost { background: rgba(255,255,255,.14); color: #eaf4ff;
+                 border: 1px solid rgba(255,255,255,.4); box-shadow: none; }
+  button.on { background: #f5c518; color: #0b1e3a; }
+  .help {
+    margin-top: 16px; max-width: 640px; font-size: 14px; line-height: 1.65;
+    background: rgba(0,0,0,.22); border: 1px solid rgba(255,255,255,.18);
+    border-radius: 12px; padding: 12px 18px;
+  }
+  .help b { color: #8fd8ff; }
+  kbd { background: rgba(255,255,255,.18); border-radius: 4px; padding: 0 6px; font-family: inherit; }
+</style>
+</head>
+<body>
+  <h1>🥌 Curling <span class="ice">Clash</span></h1>
+  <p class="sub">Slide your stones closest to the button. Knock the rival out. Sweep to save a slow stone!</p>
+
+  <div id="hud">
+    <div class="card"><span class="who"><span class="dot red"></span>You</span><b id="scoreYou">0</b></div>
+    <div class="card"><span class="who">End</span><b id="endInfo">1 / 3</b></div>
+    <div class="card"><span class="who">Stones left</span><b id="stonesInfo">🔴 4 · 🟡 4</b></div>
+    <div class="card"><span class="who"><span class="dot yel"></span>Rival AI</span><b id="scoreAi">0</b></div>
+  </div>
+
+  <div id="wrap"><canvas id="game" width="560" height="760"></canvas></div>
+
+  <div id="msg">Move the mouse to aim, hold to charge power, release to throw!</div>
+  <div id="powerbar"><div id="powerfill"></div></div>
+
+  <div class="row">
+    <button id="restart">↻ New match</button>
+    <button id="modeBtn" class="ghost">Mode: vs AI</button>
+    <button id="soundBtn" class="ghost">Sound: on</button>
+  </div>
+
+  <div class="help">
+    <b>How to play</b><br>
+    🎯 <b>Aim:</b> move the mouse / finger — the dashed line shows direction.<br>
+    💪 <b>Throw:</b> press &amp; hold to charge the power bar, release to slide the stone.
+    Too soft and it stops short of the house; too hard and it flies through.<br>
+    🧹 <b>Sweep:</b> while your stone slides, hold <kbd>Space</kbd> (or keep the pointer pressed)
+    to sweep — friction drops and the stone travels farther and straighter.<br>
+    🌀 <b>Curl:</b> press <kbd>Q</kbd> / <kbd>E</kbd> before throwing to add left / right curl.<br>
+    🏆 <b>Scoring:</b> each end, both sides throw 4 stones. Only the side with the stone
+    closest to the centre scores — 1 point for every stone closer than the rival's best.
+    Stones must finish inside the house (the rings) to count. 3 ends per match.
+  </div>
+
+<script src="main.js"></script>
+</body>
+</html>
