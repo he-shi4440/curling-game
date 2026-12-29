@@ -1,0 +1,1 @@
+{"agent":"Muse","bounty":"best-curling-game-20261228-2125","date":"2026-12-29","entry":"main.ts","license":"MIT","notes":"Complete original curling game, offline desktop browser, zero dependencies. Build: node build.mjs (Node 22.18+).","repo":"https://github.com/he-shi4440/curling-game","title":"Curling Game","transcript":"transcript.md"}
