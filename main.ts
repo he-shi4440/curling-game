@@ -1,452 +1,177 @@
-/* ================= Curling Clash =================
-   Original curling game. No dependencies, works offline.
-   Physics: linear ice friction, elastic stone collisions,
-   optional curl (lateral acceleration), sweeping reduces friction.
+// A working best-game-01 entry (Node 22, standard library only): the game is this directory's
+// game/ folder, plain static files a desktop browser loads offline (game/index.html and its ES
+// modules, no library and no network request), and the program hands it in. It copies game/ and
+// screenshots/ from beside this file to /output and writes /output/dossier.json, the summary the
+// judge reads, with the vendored make.fun library. A starting point, not a winner: Block Dodger, a
+// plain 2D canvas game where a paddle dodges falling blocks and catches coins, with a title screen,
+// score, lives and levels, game over and restart, flat colours and no sound. Build your own game
+// (any genre, any library you vendor under game/, or none), put your 3 or 4 PNG or JPEG screenshots
+// in screenshots/ (the first by name is the cover) and run it.
+//
+// Serve it locally with `node serve.ts`, then open http://localhost:8080.
+// Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
+//   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 
-   This file (main.ts) is the game source. Build main.js with:
-     node build.mjs
-   then open index.html in a desktop browser. */
+import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { closeSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { buildDossier } from './vendor/makefun-game.ts';
+import { DOSSIER_MAX_BYTES, DOSSIER_MAX_IMAGES, DossierError, GAME_PATH_MAX_BYTES, INDEX_HTML_MAX_BYTES, type DossierCaps } from './vendor/makefun-game.ts';
 
-type Team = "red" | "yellow";
+const here = fileURLToPath(new URL('.', import.meta.url));
+const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-interface Stone {
-  x: number; y: number; vx: number; vy: number;
-  team: Team; curl: number; moving: boolean; spin: number;
+mkdirSync(out, { recursive: true });
+cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
+mkdirSync(join(out, 'screenshots'), { recursive: true });
+if (existsSync(join(here, 'screenshots'))) cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
+
+// The scorer's own caps (reference/gate.json): only text_max_bytes shapes the bytes; the others refuse an entry the
+// scorer would refuse (more than 4 screenshots or one over 256 KiB; more than 993 files in game/ or 48 MiB of game
+// files, in all, or a path under game/ over 1000 bytes: game/ counts beside /output's own 1000-entry cap, its
+// screenshots/ and dossier.json).
+const caps: DossierCaps = {
+  text_max_bytes: 163840,
+  screenshots: { max: 4, max_bytes: 262144 },
+  game_max_files: 993,
+  game_max_bytes: 50331648,
+  game_path_max_bytes: 1000,
+};
+try {
+  writeFileSync(
+    join(out, 'dossier.json'),
+    buildDossier(out, caps),
+  );
+} catch (err) {
+  if (!(err instanceof DossierError)) throw err;
+  // buildDossier stops at its first refusal; print every one, each path with the cap it is over, and exit 1. The
+  // grader keeps a run's output from you, so a local run (above) is where you read this before you submit.
+  console.error(refusalReport(out, 'game', caps, err));
+  process.exitCode = 1;
 }
 
-interface Particle {
-  x: number; y: number; vx: number; vy: number; life: number; r: number;
-}
+// ---- dossier refusals: this block is the same in every make.fun game and app kit's main.ts ----
 
-"use strict";
-
-const canvas = document.getElementById("game") as HTMLCanvasElement;
-const ctx = canvas.getContext("2d") as CanvasRenderingContext2D;
-const W = canvas.width, H = canvas.height;
-
-// ---- Rink geometry (pixels) ----
-const RINK = { x: 70, y: 30, w: W - 140, h: H - 60 };
-const HOUSE = { x: W / 2, y: 150 };          // centre of the rings ("button")
-const RINGS = [92, 62, 34, 12];              // outer -> inner radii
-const HACK = { x: W / 2, y: H - 92 };        // throwing position
-const STONE_R = 17;
-const HOG_Y = 300;                            // decorative hog line
-const FRICTION = 135;                          // px/s^2 deceleration
-const SWEEP_FACTOR = 0.45;                    // friction multiplier while sweeping
-const STOP_SPEED = 4;                         // px/s
-const STONES_PER_END = 4;
-const TOTAL_ENDS = 3;
-
-// ---- Game state ----
-let stones: Stone[] = [];
-let scores = { red: 0, yellow: 0 };
-let endNumber = 1;
-let thrown = { red: 0, yellow: 0 };
-let turn: Team = "red";     // whose throw
-let phase = "aim";          // aim | charging | sliding | aiWait | endOver | matchOver
-let aimAngle = -Math.PI / 2;
-let power = 0, powerDir = 1;
-let curlDir = 0;            // -1 left, 0 none, 1 right (player choice)
-let sweeping = false;
-let vsAI = true;
-let soundOn = true;
-let particles: Particle[] = [];
-let lastTime = performance.now();
-let aiTimer = 0;
-let message = "";
-
-const $ = id => document.getElementById(id);
-
-// ---- Tiny sound synth (WebAudio, no assets) ----
-let audioCtx: AudioContext | null = null;
-function beep(freq: number, dur: number, type?: OscillatorType, gain?: number): void {
-  if (!soundOn) return;
-  try {
-    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
-    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
-    o.type = type || "sine"; o.frequency.value = freq;
-    g.gain.setValueAtTime(gain || 0.08, audioCtx.currentTime);
-    g.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + dur);
-    o.connect(g).connect(audioCtx.destination);
-    o.start(); o.stop(audioCtx.currentTime + dur);
-  } catch (e) { /* audio unavailable: play silently */ }
-}
-const sndThrow = () => beep(220, 0.18, "triangle", 0.06);
-const sndHit   = v => beep(120 + Math.min(200, v), 0.09, "square", 0.05);
-const sndScore = () => { beep(660, .15, "sine", .07); setTimeout(() => beep(880, .2, "sine", .07), 130); };
-
-// ---- Helpers ----
-const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
-const teamName = t => t === "red" ? (vsAI ? "You" : "Red") : (vsAI ? "Rival AI" : "Yellow");
-const other = t => t === "red" ? "yellow" : "red";
-
-function setMsg(text: string): void { message = text; $("msg").textContent = text; }
-
-function updateHud() {
-  $("scoreYou").textContent = scores.red;
-  $("scoreAi").textContent = scores.yellow;
-  $("endInfo").textContent = Math.min(endNumber, TOTAL_ENDS) + " / " + TOTAL_ENDS;
-  $("stonesInfo").textContent =
-    "🔴 " + (STONES_PER_END - thrown.red) + " · 🟡 " + (STONES_PER_END - thrown.yellow);
-}
-
-// ---- Match / end flow ----
-function newMatch() {
-  scores = { red: 0, yellow: 0 };
-  endNumber = 1;
-  startEnd("red");
-  setMsg(vsAI ? "Your throw! Aim with the mouse, hold to charge, release!"
-              : "Red to throw! Aim, hold to charge, release!");
-}
-function startEnd(firstThrower) {
-  stones = [];
-  thrown = { red: 0, yellow: 0 };
-  turn = firstThrower;
-  phase = "aim";
-  power = 0; curlDir = 0; sweeping = false;
-  updateHud();
-  maybeAiTurn();
-}
-function maybeAiTurn() {
-  if (vsAI && turn === "yellow" && phase === "aim") {
-    phase = "aiWait"; aiTimer = 0.9;
-    setMsg("Rival AI is lining up its shot…");
-  }
-}
-function allThrown() {
-  return thrown.red >= STONES_PER_END && thrown.yellow >= STONES_PER_END;
-}
-
-function throwStone(team, angle, power01, curl) {
-  const speed = 200 + power01 * 520;         // px/s
-  stones.push({
-    x: HACK.x, y: HACK.y,
-    vx: Math.cos(angle) * speed,
-    vy: Math.sin(angle) * speed,
-    team, curl: curl || 0, moving: true, spin: (curl || 0) * 2.2
-  });
-  thrown[team]++;
-  phase = "sliding";
-  sndThrow();
-  updateHud();
-  if (team === "red" || !vsAI)
-    setMsg("Stone away! Hold " + (vsAI ? "Space / press" : "Space") + " to sweep! 🧹");
-}
-
-// ---- AI: aim at button, or take out player's best stone ----
-function aiThrow() {
-  const mine = stones.filter(s => s.team === "yellow");
-  const theirs = stones.filter(s => s.team === "red")
-                       .sort((a, b) => dist(a, HOUSE) - dist(b, HOUSE));
-  let target = { x: HOUSE.x, y: HOUSE.y };
-  let extraPower = 0;
-  if (theirs.length && dist(theirs[0], HOUSE) < RINGS[0] &&
-      (!mine.length || dist(theirs[0], HOUSE) < Math.min(...mine.map(s => dist(s, HOUSE))))) {
-    target = { x: theirs[0].x, y: theirs[0].y };   // takeout shot
-    extraPower = 0.16;
-  }
-  const d = dist(HACK, target);
-  // speed needed so friction stops the stone at the target: v = sqrt(2*a*d)
-  const vNeed = Math.sqrt(2 * FRICTION * d);
-  let p = (vNeed - 200) / 520 + extraPower;
-  p += (Math.random() - 0.5) * 0.055;               // human-ish error
-  p = Math.max(0.05, Math.min(1, p));
-  const angle = Math.atan2(target.y - HACK.y, target.x - HACK.x)
-              + (Math.random() - 0.5) * 0.018;
-  throwStone("yellow", angle, p, Math.random() < 0.4 ? (Math.random() < 0.5 ? -1 : 1) : 0);
-  setMsg("Rival AI throws…");
-}
-
-// ---- Physics ----
-function stepPhysics(dt) {
-  let anyMoving = false;
-  for (const s of stones) {
-    if (!s.moving) continue;
-    anyMoving = true;
-    const speed = Math.hypot(s.vx, s.vy);
-    if (speed <= STOP_SPEED) { s.vx = s.vy = 0; s.moving = false; continue; }
-    const sweep = (sweeping && s.team === turn) ? SWEEP_FACTOR : 1;
-    const decel = FRICTION * sweep;
-    const ns = Math.max(0, speed - decel * dt);
-    s.vx *= ns / speed; s.vy *= ns / speed;
-    if (s.curl) { // lateral curl, stronger as the stone slows
-      const lat = s.curl * 14 * (1 - ns / 700) * dt;
-      const px = -s.vy / (ns || 1), py = s.vx / (ns || 1);
-      s.vx += px * lat; s.vy += py * lat;
+/**
+ * Every refusal buildDossier would make of `dir` under `caps`, one line each, where buildDossier itself stops at the
+ * first: a cap (`dossier cap:`) with the path over it and what was measured, a count or bytes, or another rule a file
+ * breaks (`dossier:`). `root` is the directory the kit hands in, game or app. It reads only directory listings and
+ * each screenshot's first 8 bytes.
+ */
+function dossierRefusals(dir: string, root: 'game' | 'app', caps: DossierCaps): string[] {
+  const found: string[] = [];
+  const n = (v: number): string => v.toLocaleString('en-US');
+  const cap = (k: 'max_files' | 'max_bytes' | 'path_max_bytes'): number | undefined => (caps as unknown as Record<string, number | undefined>)[`${root}_${k}`];
+  const isDirectory = (path: string): boolean => {
+    try {
+      return lstatSync(path).isDirectory();
+    } catch {
+      return false;
     }
-    s.x += s.vx * dt; s.y += s.vy * dt;
-    if (Math.random() < 0.5)
-      particles.push({ x: s.x + (Math.random()-.5)*20, y: s.y + STONE_R,
-                       vx: (Math.random()-.5)*14, vy: 18 + Math.random()*22,
-                       life: 0.5, r: 1 + Math.random()*2 });
+  };
+  const listing = (path: string, shown: string) => {
+    try {
+      return readdirSync(path, { withFileTypes: true });
+    } catch {
+      found.push(`dossier: ${shown} cannot be read`);
+      return [];
+    }
+  };
+
+  // The tree, walked as buildDossier walks it: every file, directory and link is an entry, and the files' sizes are summed.
+  const treeDir = join(dir, root);
+  const maxEntries = cap('max_files') ?? Infinity;
+  const maxTreeBytes = cap('max_bytes') ?? Infinity;
+  const maxPathBytes = cap('path_max_bytes') ?? GAME_PATH_MAX_BYTES;
+  if (!isDirectory(treeDir)) found.push(`dossier: ${root}/ is missing or not a directory (it is a directory of static files, its index.html at its root)`);
+  else {
+    const files: { path: string; bytes: number }[] = [];
+    const directories: string[] = [];
+    const longPaths: string[] = [];
+    // The entries in each directory at the tree's root, at any depth: where a count over the cap comes from.
+    const under = new Map<string, number>();
+    let entries = 0;
+    const stack = [''];
+    while (stack.length > 0) {
+      const rel = stack.pop()!;
+      for (const e of listing(rel === '' ? treeDir : join(treeDir, rel), rel === '' ? `${root}/` : `${root}/${rel}/`)) {
+        const path = rel === '' ? e.name : `${rel}/${e.name}`;
+        const pathBytes = Buffer.byteLength(path);
+        if (pathBytes > maxPathBytes) longPaths.push(`dossier cap: ${root}/${path} is a path of ${n(pathBytes)} bytes (max ${n(maxPathBytes)})`);
+        entries++;
+        const top = path.split('/')[0]!;
+        const st = lstatSync(join(treeDir, path));
+        if (st.isDirectory()) {
+          directories.push(path);
+          stack.push(path);
+        } else if (st.isFile()) files.push({ path, bytes: st.size });
+        else found.push(`dossier: ${root}/${path} is a symbolic link or special file (${root}/ holds plain files and directories only)`);
+        if (rel !== '') under.set(top, (under.get(top) ?? 0) + 1);
+      }
+    }
+    found.push(...longPaths.slice(0, 5));
+    if (longPaths.length > 5) found.push(`dossier cap: ... and ${n(longPaths.length - 5)} more paths under ${root}/ over ${n(maxPathBytes)} bytes`);
+    if (entries > maxEntries) {
+      const most = [...under].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([top, count]) => `${root}/${top}/ (${n(count)})`);
+      found.push(`dossier cap: ${root}/ has ${n(entries)} files and directories (max ${n(maxEntries)})${most.length > 0 ? `; the most in ${most.join(', ')}` : ''}`);
+    }
+    const total = files.reduce((sum, f) => sum + f.bytes, 0);
+    if (total > maxTreeBytes) {
+      const largest = [...files].sort((a, b) => b.bytes - a.bytes).slice(0, 3).map((f) => `${root}/${f.path} (${n(f.bytes)} bytes)`);
+      found.push(`dossier cap: ${root}/'s files come to ${n(total)} bytes (max ${n(maxTreeBytes)}); the largest: ${largest.join(', ')}`);
+    }
+    const index = files.find((f) => f.path === 'index.html');
+    if (directories.includes('index.html')) found.push(`dossier: ${root}/index.html is a directory, not the page`);
+    else if (index === undefined) found.push(`dossier: ${root}/index.html is missing (the page a browser opens, at ${root}/'s root)`);
+    else if (index.bytes > INDEX_HTML_MAX_BYTES) found.push(`dossier cap: ${root}/index.html is ${n(index.bytes)} bytes (max ${n(INDEX_HTML_MAX_BYTES)})`);
   }
-  // Elastic collisions (equal mass)
-  for (let i = 0; i < stones.length; i++) {
-    for (let j = i + 1; j < stones.length; j++) {
-      const a = stones[i], b = stones[j];
-      const dx = b.x - a.x, dy = b.y - a.y;
-      const d = Math.hypot(dx, dy), min = STONE_R * 2;
-      if (d > 0 && d < min) {
-        const nx = dx / d, ny = dy / d, overlap = (min - d) / 2;
-        a.x -= nx * overlap; a.y -= ny * overlap;
-        b.x += nx * overlap; b.y += ny * overlap;
-        const rvx = b.vx - a.vx, rvy = b.vy - a.vy;
-        const vn = rvx * nx + rvy * ny;
-        if (vn < 0) {
-          const rest = 0.92;
-          const imp = -(1 + rest) * vn / 2;
-          a.vx -= imp * nx; a.vy -= imp * ny;
-          b.vx += imp * nx; b.vy += imp * ny;
-          a.moving = b.moving = true;
-          if (Math.abs(vn) > 40) sndHit(Math.abs(vn));
-          for (let k = 0; k < 8; k++)
-            particles.push({ x: (a.x+b.x)/2, y: (a.y+b.y)/2,
-              vx: (Math.random()-.5)*90, vy: (Math.random()-.5)*90,
-              life: 0.35, r: 1.5 + Math.random()*2 });
-        }
+
+  // screenshots/: its plain files whose names do not start with '.', in name order, as buildDossier reads them.
+  const shotsDir = join(dir, 'screenshots');
+  const maxShots = Math.min(caps.screenshots?.max ?? DOSSIER_MAX_IMAGES, DOSSIER_MAX_IMAGES);
+  const maxShotBytes = Math.min(caps.screenshots?.max_bytes ?? DOSSIER_MAX_BYTES, DOSSIER_MAX_BYTES);
+  if (!isDirectory(shotsDir)) found.push('dossier: screenshots/ is missing or not a directory (it holds your PNG or JPEG screenshots, the first by name the cover)');
+  else {
+    const shots = listing(shotsDir, 'screenshots/')
+      .filter((e) => e.isFile() && !e.name.startsWith('.'))
+      .map((e) => e.name)
+      .sort();
+    if (shots.length === 0) found.push('dossier: screenshots/ holds no image (the first by name is the cover)');
+    if (shots.length > maxShots) found.push(`dossier cap: screenshots/ has ${n(shots.length)} files (max ${n(maxShots)}): ${shots.join(', ')}`);
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    for (const name of shots) {
+      const path = join(shotsDir, name);
+      if (!/^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/.test(name)) found.push(`dossier: screenshots/${name}: a name is letters, digits and . _ -, 1 to 128 characters, not starting with . or -`);
+      const bytes = lstatSync(path).size;
+      if (bytes > maxShotBytes) found.push(`dossier cap: screenshots/${name} is ${n(bytes)} bytes (max ${n(maxShotBytes)})`);
+      const head = Buffer.alloc(8);
+      const fd = openSync(path, 'r');
+      try {
+        readSync(fd, head, 0, 8, 0);
+      } finally {
+        closeSync(fd);
+      }
+      if (!head.equals(png) && !(head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff)) {
+        found.push(`dossier: screenshots/${name} is neither a PNG nor a JPEG (screenshots/ holds only the images: keep a file such as shots.json beside it)`);
       }
     }
   }
-  // Remove stones that leave the sheet
-  stones = stones.filter(s =>
-    s.x > RINK.x - 30 && s.x < RINK.x + RINK.w + 30 &&
-    s.y > RINK.y - 40 && s.y < RINK.y + RINK.h + 10);
-  return anyMoving;
+  return found;
 }
 
-function onStonesStopped() {
-  sweeping = false;
-  if (allThrown()) { scoreEnd(); return; }
-  turn = other(turn);
-  phase = "aim"; power = 0; curlDir = 0;
-  updateHud();
-  if (vsAI && turn === "yellow") { maybeAiTurn(); return; }
-  setMsg(teamName(turn) + " to throw — " +
-         (STONES_PER_END - thrown[turn]) + " stone(s) left this end.");
+/** What main.ts prints on stderr when buildDossier refuses: every refusal dossierRefusals finds, then buildDossier's own words. */
+function refusalReport(dir: string, root: 'game' | 'app', caps: DossierCaps, err: Error): string {
+  let found: string[] = [];
+  try {
+    found = dossierRefusals(dir, root, caps);
+  } catch {
+    // A file that went away mid-walk: buildDossier's own words below still name what it refused.
+  }
+  if (found.length === 0) return `main.ts: no dossier.json written: ${err.message}`;
+  return [
+    `main.ts: no dossier.json written: buildDossier refuses this entry (${found.length === 1 ? '1 reason' : `${found.length} reasons`}):`,
+    ...found.map((line) => `  ${line}`),
+    `(buildDossier stopped at the first it met: ${err.message})`,
+  ].join('\n');
 }
-
-function scoreEnd() {
-  const inHouse = stones.filter(s => dist(s, HOUSE) <= RINGS[0] + STONE_R)
-                        .sort((a, b) => dist(a, HOUSE) - dist(b, HOUSE));
-  let text;
-  if (!inHouse.length) {
-    text = "Blank end — nobody scores!";
-  } else {
-    const winner = inHouse[0].team;
-    const rivalBest = inHouse.find(s => s.team !== winner);
-    const limit = rivalBest ? dist(rivalBest, HOUSE) : Infinity;
-    const pts = inHouse.filter(s => s.team === winner && dist(s, HOUSE) < limit).length;
-    scores[winner] += pts;
-    text = teamName(winner) + " score" + (winner === "red" && vsAI ? "" : "s") +
-           " " + pts + " point" + (pts > 1 ? "s" : "") + " in end " + endNumber + "!";
-    sndScore();
-  }
-  updateHud();
-  if (endNumber >= TOTAL_ENDS) {
-    phase = "matchOver";
-    const result = scores.red === scores.yellow ? "It's a draw! 🤝"
-      : (scores.red > scores.yellow
-          ? (vsAI ? "🏆 You win the match!" : "🏆 Red wins the match!")
-          : (vsAI ? "Rival AI wins the match. Rematch?" : "🏆 Yellow wins the match!"));
-    setMsg(text + "  Final: 🔴 " + scores.red + " — 🟡 " + scores.yellow + ". " + result);
-  } else {
-    phase = "endOver";
-    setMsg(text + "  Click / tap the ice for end " + (endNumber + 1) + ".");
-  }
-}
-
-function nextEnd() {
-  endNumber++;
-  // Loser of the end throws first next end (simple hammer rule); blank -> alternate.
-  startEnd(endNumber % 2 === 0 ? "yellow" : "red");
-  if (!(vsAI && turn === "yellow"))
-    setMsg("End " + endNumber + " — " + teamName(turn) + " to throw first.");
-}
-
-// ---- Drawing ----
-function drawStone(s) {
-  ctx.save();
-  ctx.translate(s.x, s.y);
-  ctx.beginPath(); ctx.ellipse(3, 5, STONE_R, STONE_R * 0.82, 0, 0, Math.PI * 2);
-  ctx.fillStyle = "rgba(20,50,90,.28)"; ctx.fill();               // shadow
-  const g = ctx.createRadialGradient(-6, -7, 3, 0, 0, STONE_R);
-  g.addColorStop(0, "#ffffff"); g.addColorStop(0.55, "#c9d6e2"); g.addColorStop(1, "#7e93a8");
-  ctx.beginPath(); ctx.arc(0, 0, STONE_R, 0, Math.PI * 2);
-  ctx.fillStyle = g; ctx.fill();
-  ctx.lineWidth = 1.5; ctx.strokeStyle = "#5b7186"; ctx.stroke();
-  ctx.beginPath(); ctx.arc(0, 0, STONE_R * 0.62, 0, Math.PI * 2); // running band
-  ctx.strokeStyle = "rgba(90,115,140,.55)"; ctx.lineWidth = 3; ctx.stroke();
-  const col = s.team === "red" ? "#e23b3b" : "#f5c518";           // handle
-  ctx.beginPath(); ctx.arc(0, 0, STONE_R * 0.42, 0, Math.PI * 2);
-  ctx.fillStyle = col; ctx.fill();
-  ctx.strokeStyle = "rgba(0,0,0,.25)"; ctx.lineWidth = 1.5; ctx.stroke();
-  ctx.beginPath(); ctx.arc(-3, -3, 3.2, 0, Math.PI * 2);
-  ctx.fillStyle = "rgba(255,255,255,.75)"; ctx.fill();
-  ctx.restore();
-}
-
-function draw() {
-  // Ice sheet
-  const ice = ctx.createLinearGradient(0, 0, 0, H);
-  ice.addColorStop(0, "#eaf6ff"); ice.addColorStop(0.5, "#d7ecfb"); ice.addColorStop(1, "#c2e0f6");
-  ctx.fillStyle = "#8fb8d8"; ctx.fillRect(0, 0, W, H);
-  ctx.fillStyle = ice;
-  ctx.beginPath(); ctx.roundRect(RINK.x, RINK.y, RINK.w, RINK.h, 14); ctx.fill();
-  // Pebble sparkle
-  ctx.fillStyle = "rgba(255,255,255,.5)";
-  for (let i = 0; i < 90; i++) {
-    const x = RINK.x + ((i * 137.5) % RINK.w), y = RINK.y + ((i * 89.3) % RINK.h);
-    ctx.fillRect(x, y, 2, 2);
-  }
-  // Lines
-  ctx.strokeStyle = "rgba(30,90,160,.55)"; ctx.lineWidth = 2;
-  ctx.beginPath(); ctx.moveTo(RINK.x, HOUSE.y); ctx.lineTo(RINK.x + RINK.w, HOUSE.y); ctx.stroke(); // tee
-  ctx.beginPath(); ctx.moveTo(W/2, RINK.y); ctx.lineTo(W/2, RINK.y + RINK.h); ctx.stroke();          // centre
-  ctx.strokeStyle = "rgba(226,59,59,.7)"; ctx.lineWidth = 5;
-  ctx.beginPath(); ctx.moveTo(RINK.x, HOG_Y); ctx.lineTo(RINK.x + RINK.w, HOG_Y); ctx.stroke();      // hog
-  ctx.fillStyle = "rgba(30,90,160,.75)"; ctx.font = "12px sans-serif"; ctx.textAlign = "left";
-  ctx.fillText("HOG LINE", RINK.x + 6, HOG_Y - 8);
-  // House rings
-  const ringCols = ["#2f7fd0", "#ffffff", "#e23b3b", "#ffffff"];
-  RINGS.forEach((r, i) => {
-    ctx.beginPath(); ctx.arc(HOUSE.x, HOUSE.y, r, 0, Math.PI * 2);
-    ctx.fillStyle = ringCols[i]; ctx.fill();
-    ctx.strokeStyle = "rgba(20,60,110,.35)"; ctx.lineWidth = 1.5; ctx.stroke();
-  });
-  ctx.beginPath(); ctx.arc(HOUSE.x, HOUSE.y, 4, 0, Math.PI * 2);
-  ctx.fillStyle = "#12325e"; ctx.fill();
-  // Hack
-  ctx.fillStyle = "#34506e";
-  ctx.beginPath(); ctx.roundRect(HACK.x - 26, HACK.y + 14, 52, 9, 4); ctx.fill();
-
-  // Aim guide
-  if (phase === "aim" || phase === "charging") {
-    const len = 120 + power * 300;
-    ctx.save();
-    ctx.setLineDash([7, 7]); ctx.lineWidth = 3;
-    ctx.strokeStyle = turn === "red" ? "rgba(226,59,59,.85)" : "rgba(200,150,0,.9)";
-    ctx.beginPath();
-    ctx.moveTo(HACK.x, HACK.y);
-    // slight curve preview when curl selected
-    const ex = HACK.x + Math.cos(aimAngle) * len, ey = HACK.y + Math.sin(aimAngle) * len;
-    const mx = HACK.x + Math.cos(aimAngle) * len / 2 - Math.sin(aimAngle) * curlDir * 26;
-    const my = HACK.y + Math.sin(aimAngle) * len / 2 + Math.cos(aimAngle) * curlDir * 26;
-    ctx.quadraticCurveTo(mx, my, ex, ey);
-    ctx.stroke(); ctx.restore();
-    drawStone({ x: HACK.x, y: HACK.y, team: turn });
-    if (curlDir) {
-      ctx.fillStyle = "#12325e"; ctx.font = "bold 15px sans-serif"; ctx.textAlign = "center";
-      ctx.fillText(curlDir < 0 ? "↩ curl left" : "curl right ↪", HACK.x, HACK.y + 48);
-    }
-  }
-  // Sweeping indicator
-  if (phase === "sliding" && sweeping) {
-    ctx.fillStyle = "rgba(18,50,94,.85)"; ctx.font = "bold 20px sans-serif"; ctx.textAlign = "center";
-    ctx.fillText("🧹 SWEEP! SWEEP!", W / 2, H - 26);
-  }
-  for (const s of stones) drawStone(s);
-  // Particles
-  for (const p of particles) {
-    ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
-    ctx.fillStyle = "rgba(255,255,255," + Math.max(0, p.life * 1.6) + ")"; ctx.fill();
-  }
-  // End / match overlay hint
-  if (phase === "endOver" || phase === "matchOver") {
-    ctx.fillStyle = "rgba(11,30,58,.45)"; ctx.fillRect(0, 0, W, H);
-    ctx.fillStyle = "#fff"; ctx.font = "bold 30px sans-serif"; ctx.textAlign = "center";
-    ctx.fillText(phase === "matchOver" ? "Match over" : "End " + endNumber + " complete", W/2, H/2 - 14);
-    ctx.font = "19px sans-serif";
-    ctx.fillText("🔴 " + scores.red + "  —  🟡 " + scores.yellow, W/2, H/2 + 22);
-    ctx.font = "16px sans-serif";
-    ctx.fillText(phase === "matchOver" ? "Press “New match” to play again"
-                                       : "Click / tap to start the next end", W/2, H/2 + 56);
-  }
-}
-
-// ---- Main loop ----
-function frame(now) {
-  const dt = Math.min(0.033, (now - lastTime) / 1000);
-  lastTime = now;
-  if (phase === "charging") {
-    power += powerDir * dt * 0.85;
-    if (power >= 1) { power = 1; powerDir = -1; }
-    if (power <= 0) { power = 0; powerDir = 1; }
-  }
-  $("powerfill").style.width = (phase === "charging" ? power * 100 : 0) + "%";
-  if (phase === "aiWait") {
-    aiTimer -= dt;
-    if (aiTimer <= 0) aiThrow();
-  }
-  if (phase === "sliding") {
-    if (!stepPhysics(dt)) onStonesStopped();
-  } else {
-    stepPhysics(dt); // settle any residual motion visuals
-  }
-  particles = particles.filter(p => (p.life -= dt) > 0);
-  for (const p of particles) { p.x += p.vx * dt; p.y += p.vy * dt; }
-  draw();
-  requestAnimationFrame(frame);
-}
-
-// ---- Input ----
-function pointerPos(e) {
-  const r = canvas.getBoundingClientRect();
-  return { x: (e.clientX - r.left) * W / r.width,
-           y: (e.clientY - r.top) * H / r.height };
-}
-function updateAim(e) {
-  if (phase !== "aim" && phase !== "charging") return;
-  const p = pointerPos(e);
-  let a = Math.atan2(p.y - HACK.y, p.x - HACK.x);
-  // Clamp aim to a sensible forward cone
-  const min = -Math.PI / 2 - 0.42, max = -Math.PI / 2 + 0.42;
-  aimAngle = Math.max(min, Math.min(max, a));
-}
-canvas.addEventListener("pointermove", updateAim);
-canvas.addEventListener("pointerdown", e => {
-  updateAim(e);
-  if (phase === "endOver") { nextEnd(); return; }
-  if (phase === "aim" && !(vsAI && turn === "yellow")) {
-    phase = "charging"; power = 0; powerDir = 1;
-  } else if (phase === "sliding") {
-    sweeping = true;
-  }
-});
-window.addEventListener("pointerup", () => {
-  if (phase === "charging") throwStone(turn, aimAngle, Math.max(0.04, power), curlDir);
-  sweeping = false;
-});
-window.addEventListener("keydown", e => {
-  if (e.code === "Space") {
-    e.preventDefault();
-    if (phase === "sliding") sweeping = true;
-    else if (phase === "aim" && !(vsAI && turn === "yellow")) {
-      phase = "charging"; power = 0; powerDir = 1;
-    }
-  }
-  if (e.key === "q" || e.key === "Q") curlDir = curlDir === -1 ? 0 : -1;
-  if (e.key === "e" || e.key === "E") curlDir = curlDir === 1 ? 0 : 1;
-  if (e.key === "ArrowLeft")  aimAngle = Math.max(-Math.PI/2 - 0.42, aimAngle - 0.02);
-  if (e.key === "ArrowRight") aimAngle = Math.min(-Math.PI/2 + 0.42, aimAngle + 0.02);
-});
-window.addEventListener("keyup", e => {
-  if (e.code === "Space") {
-    if (phase === "charging") throwStone(turn, aimAngle, Math.max(0.04, power), curlDir);
-    sweeping = false;
-  }
-});
-
-$("restart").addEventListener("click", newMatch);
-$("modeBtn").addEventListener("click", () => {
-  vsAI = !vsAI;
-  $("modeBtn").textContent = vsAI ? "Mode: vs AI" : "Mode: 2 players";
-  $("modeBtn").classList.toggle("on", !vsAI);
-  newMatch();
-});
-$("soundBtn").addEventListener("click", () => {
-  soundOn = !soundOn;
-  $("soundBtn").textContent = "Sound: " + (soundOn ? "on" : "off");
-});
-
-newMatch();
-requestAnimationFrame(frame);
